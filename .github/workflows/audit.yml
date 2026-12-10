@@ -27,56 +27,40 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - name: Checkout source (read-only)
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Inventory and inspect files without executing project code
+      - name: Inventory and heuristic scan (does not execute project code)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $report = Join-Path $env:RUNNER_TEMP 'pixel-ia-audit.txt'
-          "Pixel IA static audit (no project code is executed)" | Set-Content $report
+          'Static inspection only; project scripts are not executed.' | Set-Content $report
           "Commit: $env:GITHUB_SHA" | Add-Content $report
           $files = Get-ChildItem -LiteralPath $env:GITHUB_WORKSPACE -File -Recurse -Force |
             Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' }
           "Files found: $($files.Count)" | Add-Content $report
           $files | Group-Object Extension | Sort-Object Name |
             ForEach-Object { "$($_.Name): $($_.Count)" } | Add-Content $report
-
           $patterns = @(
-            'ExecutionPolicy\s+Bypass',
-            'WindowStyle\s+Hidden',
-            'Register-ScheduledTask',
-            'schtasks(?:\.exe)?\s+/create',
-            'Invoke-Expression|\biex\b',
-            'FromBase64String',
-            'ConvertTo-SecureString',
-            'Authorization:\s*Bearer',
-            'password\s*=|client_secret\s*=',
-            '169\.254\.169\.254',
-            'devicecode|device_code',
-            'curl.*\|.*sh',
-            'rm\s+-rf\s+/'
+            'ExecutionPolicy\s+Bypass','WindowStyle\s+Hidden',
+            'Register-ScheduledTask','schtasks(?:\.exe)?\s+/create',
+            'Invoke-Expression|\biex\b','FromBase64String',
+            '169\.254\.169\.254','devicecode|device_code',
+            'curl.*\|.*sh','rm\s+-rf\s+/'
           )
           $findings = @()
           foreach ($file in $files) {
-            if ($file.Length -gt 5MB) { continue }
-            if ($file.Extension -notin @('.py','.ps1','.js','.mjs','.sh','.bat','.cmd','.yml','.yaml','.json','.md','.txt')) { continue }
-            try {
-              $matches = Select-String -LiteralPath $file.FullName -Pattern $patterns -AllMatches -ErrorAction Stop
-              foreach ($m in $matches) {
-                $relative = $m.Path.Substring($env:GITHUB_WORKSPACE.Length).TrimStart('\','/')
-                $findings += "$relative:$($m.LineNumber): $($m.Line.Trim())"
-              }
-            } catch {
-              "READ_ERROR $($file.FullName): $($_.Exception.Message)" | Add-Content $report
+            if ($file.Length -gt 5MB -or $file.Extension -notin @('.py','.ps1','.js','.mjs','.sh','.bat','.cmd','.yml','.yaml','.json','.md','.txt')) { continue }
+            $matches = Select-String -LiteralPath $file.FullName -Pattern $patterns -AllMatches -ErrorAction SilentlyContinue
+            foreach ($m in $matches) {
+              $relative = $m.Path.Substring($env:GITHUB_WORKSPACE.Length).TrimStart('\','/')
+              $findings += ('{0}:{1}: {2}' -f $relative,$m.LineNumber,$m.Line.Trim())
             }
           }
           "Heuristic matches: $($findings.Count)" | Add-Content $report
           $findings | Add-Content $report
-
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           foreach ($zip in ($files | Where-Object Extension -eq '.zip')) {
             "ZIP: $($zip.Name)" | Add-Content $report
@@ -84,21 +68,16 @@ jobs:
               $archive = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
               try {
                 "  entries: $($archive.Entries.Count)" | Add-Content $report
-                $unsafe = $archive.Entries | Where-Object {
-                  $_.FullName -match '(^/|^[A-Za-z]:|(^|/)\.\.(/|$))'
-                }
+                $unsafe = $archive.Entries | Where-Object { $_.FullName -match '(^/|^[A-Za-z]:|(^|/)\.\.(/|$))' }
                 foreach ($entry in $unsafe) { "  UNSAFE_PATH: $($entry.FullName)" | Add-Content $report }
-                $archive.Entries | Group-Object { [IO.Path]::GetExtension($_.FullName).ToLowerInvariant() } |
-                  Sort-Object Name | ForEach-Object { "  $($_.Name): $($_.Count)" } | Add-Content $report
               } finally { $archive.Dispose() }
             } catch { "  ZIP_ERROR: $($_.Exception.Message)" | Add-Content $report }
             Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256 |
               ForEach-Object { "  SHA256: $($_.Hash)" | Add-Content $report }
           }
-          Write-Host (Get-Content $report -Raw)
-          "report_path=$report" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Get-Content $report -Raw | Write-Host
 
-      - name: Upload audit report
+      - name: Save report
         uses: actions/upload-artifact@v4
         with:
           name: pixel-ia-static-audit

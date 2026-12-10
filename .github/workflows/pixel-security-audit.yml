@@ -1,0 +1,91 @@
+name: Pixel IA - Windows Security Audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Tag of the GitHub Release containing Pixel-IA-Seguranca-Fase1.zip"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pixel-ia-security-audit
+  cancel-in-progress: false
+
+jobs:
+  static-audit:
+    name: Static audit (no project code execution)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download audit package as data
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release download $env:RELEASE_TAG --repo $env:REPOSITORY --pattern 'Pixel-IA-Seguranca-Fase1.zip' --dir $env:RUNNER_TEMP
+          $archive = Join-Path $env:RUNNER_TEMP 'Pixel-IA-Seguranca-Fase1.zip'
+          if (!(Test-Path -LiteralPath $archive -PathType Leaf)) { throw 'Audit archive was not found in the selected release.' }
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "SHA256=$hash" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
+          try {
+            $entries = @($zip.Entries)
+            "ZIP entries: $($entries.Count)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            if ($entries.Count -gt 30000) { throw 'Archive entry limit exceeded.' }
+            $total = ($entries | Measure-Object -Property Length -Sum).Sum
+            "Uncompressed bytes: $total" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            if ($total -gt 5000000000) { throw 'Archive expansion limit exceeded.' }
+            foreach ($entry in $entries) {
+              if ($entry.FullName.StartsWith('/') -or $entry.FullName -match '(^|/)\.\.(/|$)' -or $entry.FullName -match '^[A-Za-z]:') {
+                throw "Unsafe archive path: $($entry.FullName)"
+              }
+            }
+          } finally {
+            $zip.Dispose()
+          }
+      - name: Extract archive in disposable runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $destination = Join-Path $env:RUNNER_TEMP 'pixel-ia-source'
+          Expand-Archive -LiteralPath (Join-Path $env:RUNNER_TEMP 'Pixel-IA-Seguranca-Fase1.zip') -DestinationPath $destination -Force
+          "Extracted to ephemeral runner storage." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Inventory and syntax-only checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $root = Join-Path $env:RUNNER_TEMP 'pixel-ia-source'
+          $files = Get-ChildItem -LiteralPath $root -Recurse -File -Force
+          $files | Group-Object Extension | Sort-Object Count -Descending | ForEach-Object {
+            "$($_.Name): $($_.Count)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          $python = Get-Command python -ErrorAction SilentlyContinue
+          if ($python) {
+            $pyFiles = @($files | Where-Object Extension -eq '.py')
+            $failed = 0
+            foreach ($file in $pyFiles) {
+              & python -m py_compile $file.FullName 2>$null
+              if ($LASTEXITCODE -ne 0) { $failed++ }
+            }
+            "Python files: $($pyFiles.Count); syntax failures: $failed" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            if ($failed -gt 0) { Write-Error "$failed Python syntax checks failed." }
+          }
+          $js = Get-Command node -ErrorAction SilentlyContinue
+          if ($js) {
+            $jsFiles = @($files | Where-Object { $_.Extension -in '.js','.mjs','.cjs' })
+            $failed = 0
+            foreach ($file in $jsFiles) {
+              & node --check $file.FullName 2>$null
+              if ($LASTEXITCODE -ne 0) { $failed++ }
+            }
+            "JavaScript files: $($jsFiles.Count); syntax failures: $failed" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            if ($failed -gt 0) { Write-Error "$failed JavaScript syntax checks failed." }
+          }
+          "IMPORTANT: This workflow does not execute the application, install dependencies, or run skill scripts." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
